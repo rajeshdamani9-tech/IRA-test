@@ -1,0 +1,509 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IRA safety test page</title>
+<style>
+body{font-family:sans-serif;margin:0;padding:12px;background:#fff8ee;color:#222;font-size:16px}
+h1{font-size:20px;margin:6px 0}
+h2{font-size:18px;margin:4px 0}
+#banner{padding:12px;border-radius:8px;font-weight:bold;margin:8px 0;background:#eee}
+#banner.ok{background:#d8f3dc;color:#1b4332}
+#banner.stop{background:#ffd6d6;color:#8b0000}
+.panel{border:2px solid #d98a3d;border-radius:10px;padding:10px;margin:12px 0;background:#fff}
+button{font-size:16px;padding:12px;margin:6px 0;width:100%;border:2px solid #d98a3d;border-radius:10px;background:#fff}
+button:disabled{opacity:.4}
+pre{white-space:pre-wrap;word-wrap:break-word;background:#f4f4f4;padding:8px;border-radius:6px;font-size:14px}
+.small{font-size:14px;color:#555}
+</style>
+</head>
+<body>
+<h1>IRA safety test page</h1>
+<p class="small">Test copy only. It loads its own file db-test.js (same folder) and uses the storage box "ira-test-db". Your real IRA data is blocked and never opened.</p>
+<div id="banner">Starting safety checks...</div>
+<pre id="envlog"></pre>
+
+<div class="panel">
+<h2>Test A: all-or-nothing saving</h2>
+<p class="small">Forces a failure in the middle of an import and checks that nothing was saved. Then runs the same import without the failure as a control.</p>
+<button id="runA" disabled>Run Test A</button>
+<pre id="outA">Not run yet.</pre>
+<button id="copyA" disabled>Copy Test A result</button>
+<button id="doneA" disabled>I have reviewed Test A. Unlock Test B.</button>
+</div>
+
+<div class="panel">
+<h2>Test B: safe ID fallback</h2>
+<p class="small">Pretends the phone has no modern ID maker, then no ID maker at all. Nothing may be saved without a safe ID.</p>
+<button id="runB" disabled>Run Test B</button>
+<pre id="outB">Locked until Test A is reviewed.</pre>
+<button id="copyB" disabled>Copy Test B result</button>
+<button id="doneB" disabled>I have reviewed Test B. Unlock Test C.</button>
+</div>
+
+<div class="panel">
+<h2>Test C: approval gate</h2>
+<p class="small">Checks that an action can only run when a task is properly approved. Includes forged records that must be refused.</p>
+<button id="runC" disabled>Run Test C</button>
+<pre id="outC">Locked until Test B is reviewed.</pre>
+<button id="copyC" disabled>Copy Test C result</button>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  var TEST_DB = "ira-test-db";
+  var REAL_DB = "ira-db";
+  var OLD_LINE = 'var DB_NAME = "ira-db";';
+  var NEW_LINE = 'var DB_NAME = "ira-test-db";';
+  var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  var stopped = false;
+  var openLog = { allowed: 0, blocked: 0 };
+  var origPut = IDBObjectStore.prototype.put;
+  var realOpen = indexedDB.open.bind(indexedDB);
+
+  function $(id) { return document.getElementById(id); }
+  var banner = $("banner");
+  var envlog = $("envlog");
+
+  function lockAll() {
+    stopped = true;
+    var b = document.querySelectorAll("button");
+    for (var i = 0; i < b.length; i++) { b[i].disabled = true; }
+  }
+  function stopNow(msg) {
+    banner.className = "stop";
+    banner.textContent = "STOP: " + msg + " No test is allowed.";
+    lockAll();
+  }
+  function restoreAll() {
+    try { IDBObjectStore.prototype.put = origPut; } catch (e) {}
+    try { delete HTMLAnchorElement.prototype.click; } catch (e) {}
+    try { delete window.crypto.randomUUID; } catch (e) {}
+    try { delete window.crypto.getRandomValues; } catch (e) {}
+  }
+
+  // ---------- report helper ----------
+  function Rep(title) { this.title = title; this.lines = []; this.bad = 0; this.inconclusive = false; }
+  Rep.prototype.check = function (cond, text) {
+    this.lines.push((cond ? "OK - " : "FAIL - ") + text);
+    if (!cond) { this.bad++; }
+  };
+  Rep.prototype.note = function (text) { this.lines.push("- " + text); };
+  Rep.prototype.text = function () {
+    var r = this.bad ? "FAIL" : (this.inconclusive ? "INCONCLUSIVE" : "PASS");
+    return this.title + "\n" + this.lines.join("\n") + "\nRESULT: " + r;
+  };
+
+  function seq(fns) {
+    return fns.reduce(function (p, f) { return p.then(f); }, Promise.resolve());
+  }
+  function counts() {
+    return Promise.all([
+      IRADB.listRecords("tasks", true),
+      IRADB.listRecords("approvals", true),
+      IRADB.loadAll()
+    ]).then(function (r) {
+      return { tasks: r[0].length, approvals: r[1].length, main: r[2].length };
+    });
+  }
+  function same(a, b) {
+    return a.tasks === b.tasks && a.approvals === b.approvals && a.main === b.main;
+  }
+  function show(c) {
+    return c.tasks + " tasks, " + c.approvals + " approvals, " + c.main + " settings records";
+  }
+
+  // ---------- Test A ----------
+  function testA(rep) {
+    var base, dev, recs = [], file, madeCopy = null;
+    function patchClick() {
+      HTMLAnchorElement.prototype.click = function () { madeCopy = this.download; };
+    }
+    return IRADB.createRecord("tasks", { title: "A baseline" }).then(function () {
+      return Promise.all([counts(), IRADB.getDeviceId()]);
+    }).then(function (r) {
+      base = r[0];
+      dev = r[1];
+      rep.note("Before: " + show(base));
+      var now = new Date().toISOString();
+      for (var i = 1; i <= 3; i++) {
+        recs.push({
+          id: IRADB.newId(), createdAt: now, updatedAt: now, deleted: false,
+          deletedAt: null, project: "", deviceId: dev, status: "Draft",
+          title: "A import " + i
+        });
+      }
+      var backup = {
+        app: "IRA", formatVersion: 2, createdAt: new Date().toString(),
+        deviceId: dev, records: [], boxes: { tasks: recs }
+      };
+      file = new File([JSON.stringify(backup)], "test-import.json", { type: "application/json" });
+      var n = 0;
+      IDBObjectStore.prototype.put = function () {
+        n++;
+        if (n === 2) { throw new Error("forced test failure"); }
+        return origPut.apply(this, arguments);
+      };
+      patchClick();
+      return IRADB.importBackup(file).then(function () {
+        rep.check(false, "import should have failed but it succeeded");
+      }, function (err) {
+        rep.check(/Nothing was changed/.test(err.message), "import refused with: " + err.message);
+      });
+    }).then(function () {
+      restoreAll();
+      rep.check(!!madeCopy && madeCopy.indexOf("IRA-safety-backup-") === 0,
+        "safety copy was made first (" + madeCopy + "); not downloaded in test mode");
+      return Promise.all([
+        counts(),
+        Promise.all(recs.map(function (r) { return IRADB.getRecord("tasks", r.id); }))
+      ]);
+    }).then(function (r) {
+      rep.check(same(base, r[0]), "after the forced failure: " + show(r[0]) + " (must equal the Before line)");
+      rep.check(r[1].every(function (x) { return x === null; }),
+        "none of the 3 test tasks was saved, not even the first one");
+      madeCopy = null;
+      patchClick();
+      return IRADB.importBackup(file);
+    }).then(function (res) {
+      restoreAll();
+      rep.check(res && res.count === 3 && res.skipped === 0,
+        "control: the same file without the forced failure imported 3 tasks");
+      return counts();
+    }).then(function (c) {
+      rep.check(c.tasks === base.tasks + 3, "control count: " + show(c));
+    });
+  }
+
+  // ---------- Test B ----------
+  function hide(name) {
+    try {
+      Object.defineProperty(window.crypto, name, { value: undefined, configurable: true, writable: true });
+    } catch (e) {}
+  }
+  function testB(rep) {
+    var base, afterOne;
+    hide("randomUUID");
+    if (typeof window.crypto.randomUUID === "function") {
+      rep.inconclusive = true;
+      rep.note("could not switch off randomUUID on this phone, so this test cannot run");
+      return Promise.resolve();
+    }
+    var a = IRADB.newId();
+    var b = IRADB.newId();
+    rep.check(UUID.test(a) && UUID.test(b) && a !== b,
+      "without randomUUID, new IDs are still valid and different");
+    return counts().then(function (c0) {
+      base = c0;
+      return IRADB.createRecord("tasks", { title: "B fallback task" });
+    }).then(function (r) {
+      rep.check(UUID.test(r.id), "a task was saved with a fallback ID");
+      return counts();
+    }).then(function (c1) {
+      afterOne = c1;
+      rep.check(c1.tasks === base.tasks + 1, "exactly one task was added: " + show(c1));
+      hide("getRandomValues");
+      if (typeof window.crypto.getRandomValues === "function") {
+        rep.inconclusive = true;
+        rep.note("could not switch off getRandomValues, so the no-ID-maker check cannot run");
+        return null;
+      }
+      return IRADB.createRecord("tasks", { title: "B should be refused" }).then(function () {
+        rep.check(false, "the save should have been refused");
+      }, function (err) {
+        rep.check(/cannot make safe unique IDs/.test(err.message), "refused with: " + err.message);
+      });
+    }).then(function () {
+      return counts();
+    }).then(function (c2) {
+      if (!rep.inconclusive) {
+        rep.check(same(c2, afterOne), "nothing was saved when no safe ID could be made: " + show(c2));
+      }
+      restoreAll();
+      rep.check(typeof window.crypto.randomUUID === "function" || !window.crypto.randomUUID,
+        "ID-making functions put back");
+    });
+  }
+
+  // ---------- Test C ----------
+  function rawPut(box, rec) {
+    return IRADB.getDeviceId().then(function () {
+      return new Promise(function (resolve, reject) {
+        var rq = indexedDB.open(TEST_DB);
+        rq.onsuccess = function () {
+          var db = rq.result;
+          var tx = db.transaction(box, "readwrite");
+          tx.objectStore(box).put(rec);
+          tx.oncomplete = function () { db.close(); resolve(); };
+          tx.onerror = function () { db.close(); reject(tx.error); };
+          tx.onabort = function () { db.close(); reject(tx.error || new Error("raw write aborted")); };
+        };
+        rq.onerror = function () { reject(rq.error); };
+      });
+    });
+  }
+  function rawSet(box, id, changes) {
+    return IRADB.getRecord(box, id).then(function (r) {
+      var c = {};
+      Object.keys(r).forEach(function (k) { c[k] = r[k]; });
+      Object.keys(changes).forEach(function (k) { c[k] = changes[k]; });
+      return rawPut(box, c);
+    });
+  }
+  function mk(title) { return IRADB.createRecord("tasks", { title: "C " + title }); }
+
+  function testC(rep) {
+    var ran = false, goodTaskId = null, goodApprovalId = null;
+
+    function gateIs(label, id, want, part) {
+      return IRADB.checkGate(id).then(function (g) {
+        rep.check(g.allowed === want && (!part || g.reason.indexOf(part) !== -1),
+          label + " -> " + (g.allowed ? "ALLOWED" : "refused") + " (" + g.reason + ")");
+      });
+    }
+    function refused(label, p, part) {
+      return p.then(function () {
+        rep.check(false, label + " should have been refused");
+      }, function (e) {
+        rep.check(!part || e.message.indexOf(part) !== -1, label + " refused: " + e.message);
+      });
+    }
+
+    return seq([
+      function () { return gateIs("1 no task given", "", false, "no task given"); },
+      function () { return gateIs("2 unknown task", "no-such-id", false, "task not found"); },
+      function () {
+        return mk("draft").then(function (t) {
+          return gateIs("3 Draft task", t.id, false, "Draft").then(function () {
+            ran = false;
+            return refused("4 action on a Draft task",
+              IRADB.runIfApproved(t.id, function () { ran = true; }), "Not allowed");
+          }).then(function () {
+            rep.check(ran === false, "4 the action did NOT run");
+          });
+        });
+      },
+      function () {
+        return mk("waiting").then(function (t) {
+          return IRADB.requestApproval(t.id, "test").then(function () {
+            return gateIs("5 task waiting for approval", t.id, false, "Waiting for approval");
+          });
+        });
+      },
+      function () {
+        return mk("approved").then(function (t) {
+          goodTaskId = t.id;
+          return IRADB.requestApproval(t.id, "test").then(function (a) {
+            goodApprovalId = a.id;
+            return IRADB.approve(a.id);
+          }).then(function () {
+            return gateIs("6 properly approved task", t.id, true, "approved at");
+          }).then(function () {
+            ran = false;
+            return IRADB.runIfApproved(t.id, function () { ran = true; });
+          }).then(function () {
+            rep.check(ran === true, "6 the action ran only because the task was approved");
+          });
+        });
+      },
+      function () {
+        return refused("7 approving the same approval twice", IRADB.approve(goodApprovalId), "not waiting");
+      },
+      function () {
+        return IRADB.markDeleted("tasks", goodTaskId).then(function () {
+          return gateIs("8 approved task that was then deleted", goodTaskId, false, "deleted");
+        });
+      },
+      function () {
+        return mk("forged no approval record").then(function (t) {
+          return rawSet("tasks", t.id, { status: "Approved" }).then(function () {
+            return gateIs("9 forged Approved status, no approval record", t.id, false, "no approval record");
+          });
+        });
+      },
+      function () {
+        return mk("forged bad time").then(function (t) {
+          return IRADB.requestApproval(t.id, "test").then(function (a) {
+            return rawSet("tasks", t.id, { status: "Approved" }).then(function () {
+              return rawSet("approvals", a.id, { status: "Approved", approvedAt: "not-a-date" });
+            });
+          }).then(function () {
+            return gateIs("10 forged approval with a bad time", t.id, false, "no valid time");
+          });
+        });
+      },
+      function () {
+        return mk("forged still waiting").then(function (t) {
+          return IRADB.requestApproval(t.id, "test").then(function () {
+            return rawSet("tasks", t.id, { status: "Approved" });
+          }).then(function () {
+            return gateIs("11 forged Approved task, approval still waiting", t.id, false, "latest approval is not Approved");
+          });
+        });
+      },
+      function () {
+        return mk("api blocks").then(function (t) {
+          return refused("12a changing status through updateRecord",
+            IRADB.updateRecord("tasks", t.id, { status: "Approved" }), "approval steps").then(function () {
+            return refused("12b creating a task that is already Approved",
+              IRADB.createRecord("tasks", { title: "C already approved", status: "Approved" }), "always starts as Draft");
+          }).then(function () {
+            return gateIs("12c that Draft task", t.id, false, "Draft");
+          });
+        });
+      }
+    ]);
+  }
+
+  // ---------- buttons: one test at a time, review before the next ----------
+  function wire(runId, outId, copyId, doneId, nextRunId, nextOutId, name, fn) {
+    var run = $(runId), out = $(outId), copy = $(copyId);
+    var done = doneId ? $(doneId) : null;
+    var text = "";
+    run.addEventListener("click", function () {
+      if (stopped) { return; }
+      run.disabled = true;
+      out.textContent = "Running... please wait.";
+      var rep = new Rep(name);
+      var p;
+      try { p = fn(rep); } catch (e) { p = Promise.reject(e); }
+      p.catch(function (e) {
+        rep.check(false, "unexpected error: " + (e && e.message ? e.message : e));
+      }).then(function () {
+        if (openLog.blocked > 0) { rep.check(false, "the guard blocked a forbidden action (opening another box or erasing)"); }
+        restoreAll();
+        text = rep.text();
+        out.textContent = text;
+        if (openLog.blocked > 0) { stopNow("the guard blocked a forbidden action (opening another box or erasing)."); return; }
+        copy.disabled = stopped;
+        if (done) { done.disabled = stopped; }
+      });
+    });
+    copy.addEventListener("click", function () {
+      var msg = "Copied. Paste it to ChatGPT.";
+      try {
+        navigator.clipboard.writeText(text).then(function () {
+          copy.textContent = msg;
+        }, function () {
+          copy.textContent = "Could not copy. Press and hold the result text to copy it.";
+        });
+      } catch (e) {
+        copy.textContent = "Could not copy. Press and hold the result text to copy it.";
+      }
+    });
+    if (done) {
+      done.addEventListener("click", function () {
+        if (stopped) { return; }
+        $(nextRunId).disabled = false;
+        $(nextOutId).textContent = "Ready. Tap Run.";
+        done.disabled = true;
+      });
+    }
+  }
+
+  // ---------- boot: the safety checks. Any failure stops everything. ----------
+  function norm(t) { return t.replace(/\r\n/g, "\n").trim(); }
+
+  // Optional extra check: is the test copy identical to the live db.js apart from the box name?
+  function compareWithLive(testText) {
+    return fetch("../IRA/db.js", { cache: "no-store" }).then(function (r) {
+      if (!r.ok) { return "could not compare (live db.js not reachable, status " + r.status + ")"; }
+      return r.text().then(function (live) {
+        var swapped = norm(live).split(OLD_LINE).join(NEW_LINE);
+        return swapped === norm(testText)
+          ? "identical to the live db.js apart from the box name"
+          : "DIFFERENT from the live db.js. These results may not apply to the live code.";
+      });
+    }).catch(function () { return "could not compare (live db.js not reachable)"; });
+  }
+
+  function boot() {
+    // 1. Guard: only the test box may be opened; nothing may be deleted.
+    try {
+      indexedDB.open = function (name, version) {
+        if (name !== TEST_DB) { openLog.blocked++; throw new Error("BLOCKED: only " + TEST_DB + " may be opened"); }
+        openLog.allowed++;
+        return version === undefined ? realOpen(name) : realOpen(name, version);
+      };
+      indexedDB.deleteDatabase = function () {
+        openLog.blocked++;
+        throw new Error("BLOCKED: deleting a box is not allowed");
+      };
+      // Erasing records is blocked too. These locks cannot be undone while the page is open.
+      [[IDBObjectStore, "delete"], [IDBObjectStore, "clear"], [IDBCursor, "delete"]].forEach(function (x) {
+        Object.defineProperty(x[0].prototype, x[1], {
+          value: function () { openLog.blocked++; throw new Error("BLOCKED: erasing records is not allowed"); },
+          writable: false, configurable: false
+        });
+      });
+    } catch (e) {
+      stopNow("could not install the safety guard.");
+      return Promise.resolve();
+    }
+    var guardWorks = false;
+    try { indexedDB.open(REAL_DB); } catch (e) { guardWorks = /BLOCKED/.test(e.message); }
+    var deleteBlocked = false;
+    try { indexedDB.deleteDatabase(TEST_DB); } catch (e) { deleteBlocked = /BLOCKED/.test(e.message); }
+    var eraseBlocked = [IDBObjectStore.prototype.delete, IDBObjectStore.prototype.clear, IDBCursor.prototype.delete]
+      .every(function (f) {
+        try { f.call(null); } catch (e) { return /BLOCKED/.test(e.message); }
+        return false;
+      });
+    openLog.blocked = 0;  // the attempts above were deliberate self-checks
+    openLog.allowed = 0;
+    if (!guardWorks || !deleteBlocked || !eraseBlocked) {
+      stopNow("the safety guard does not work.");
+      return Promise.resolve();
+    }
+
+    // 2. Load the test-only copy that sits next to this page, and verify it BEFORE it runs.
+    var testText = "";
+    return fetch("./db-test.js", { cache: "no-store" }).then(function (r) {
+      if (!r.ok) { throw new Error("could not read db-test.js (status " + r.status + ")"); }
+      return r.text();
+    }).then(function (text) {
+      testText = text;
+      if (text.split(NEW_LINE).length !== 2) { throw new Error("the test box-name line was not found exactly once"); }
+      if (text.indexOf("ira-db") !== -1) { throw new Error("the real box name appears in the test file"); }
+      var s = document.createElement("script");
+      s.textContent = text;
+      document.head.appendChild(s);
+      if (typeof window.IRADB !== "object" || !window.IRADB) { throw new Error("db-test.js did not load"); }
+      return IRADB.getDeviceId();
+    }).then(function () {
+      return Promise.all([
+        indexedDB.databases ? indexedDB.databases() : Promise.resolve([]),
+        counts(),
+        compareWithLive(testText)
+      ]);
+    }).then(function (r) {
+      if (openLog.blocked > 0) { throw new Error("the guard blocked a forbidden action (opening another box or erasing)"); }
+      var names = r[0].map(function (d) { return d.name; }).join(", ") || "(list not available)";
+      envlog.textContent =
+        "Box in use: " + TEST_DB + "\n" +
+        "Real box " + REAL_DB + ": blocked (cannot be opened or deleted by this page)\n" +
+        "Erasing records (delete and clear): blocked and checked\n" +
+        "Box opens allowed so far: " + openLog.allowed + ", blocked attempts: " + openLog.blocked + "\n" +
+        "Boxes on this website address: " + names + "\n" +
+        "Test box now holds: " + show(r[1]) + "\n" +
+        "Test copy of db.js is " + r[2];
+      banner.className = "ok";
+      banner.textContent = "SAFE: using test box " + TEST_DB + ". Real box " + REAL_DB + " is blocked.";
+      $("runA").disabled = false;
+      $("outA").textContent = "Ready. Tap Run.";
+    }).catch(function (e) {
+      stopNow("the safety check failed (" + (e && e.message ? e.message : e) + ").");
+    });
+  }
+
+  wire("runA", "outA", "copyA", "doneA", "runB", "outB", "TEST A: all-or-nothing saving", testA);
+  wire("runB", "outB", "copyB", "doneB", "runC", "outC", "TEST B: safe ID fallback", testB);
+  wire("runC", "outC", "copyC", null, null, null, "TEST C: approval gate", testC);
+  boot();
+})();
+</script>
+</body>
+</html>
