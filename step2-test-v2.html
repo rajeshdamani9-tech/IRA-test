@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IRA Step 2 TEST</title>
+<style>
+body{font-family:sans-serif;background:#fff8ee;color:#222;max-width:520px;margin:auto;padding:16px}
+button{display:block;width:100%;font-size:17px;padding:14px;margin:8px 0;background:#fff;color:#222;border:2px solid #e8891c;border-radius:12px}
+.row{display:flex;gap:6px}.row button{font-size:14px;padding:12px 4px}
+button.on{background:#e8891c;font-weight:bold}
+.task{border-top:1px solid #ccc;padding:10px 0}
+#safe,#msg{font-weight:bold}
+</style>
+</head>
+<body>
+<h2>IRA Step 2 TEST (not the real IRA)</h2>
+<p id="safe">Checking safety...</p>
+<div id="app" hidden>
+  <button id="add">Add a task</button>
+  <div id="list"></div>
+  <p id="count"></p>
+  <button id="exp">Export test backup</button>
+  <button id="imp">Import test backup</button>
+  <input id="file" type="file" accept=".json,application/json" hidden>
+  <p id="msg"></p>
+</div>
+<script>
+(function () {
+  "use strict";
+  var BOX = "ira-test-db", stopped = false;
+  var $ = function (id) { return document.getElementById(id); };
+  function stop(why) {
+    stopped = true;
+    $("app").hidden = true;
+    $("safe").textContent = "STOP: " + why;
+  }
+  function blocked() {
+    stop("a blocked action was attempted.");
+    throw new Error("Blocked by test page");
+  }
+
+  // Safety locks: only the test box may open, and nothing may be erased.
+  var realOpen = IDBFactory.prototype.open;
+  IDBFactory.prototype.open = function (name) {
+    if (name !== BOX) blocked();
+    return realOpen.apply(this, arguments);
+  };
+  IDBFactory.prototype.deleteDatabase = blocked;
+  IDBObjectStore.prototype["delete"] = blocked;
+  IDBObjectStore.prototype.clear = blocked;
+  IDBCursor.prototype["delete"] = blocked;
+
+  // Test downloads are named TEST-... so they are never mixed up with real backups.
+  var realClick = HTMLAnchorElement.prototype.click;
+  HTMLAnchorElement.prototype.click = function () {
+    if (this.download) this.download = "TEST-" + this.download;
+    return realClick.call(this);
+  };
+
+  function mine(all) {
+    return all.filter(function (t) { return t.project === "step2-test"; });
+  }
+  function fail(e) { $("msg").textContent = "Problem: " + e.message; }
+
+  function show() {
+    return IRADB.listRecords("tasks", true).then(function (all) {
+      var list = mine(all), gone = 0;
+      $("list").innerHTML = "";
+      list.forEach(function (t, i) {
+        if (t.deleted) { gone++; return; }
+        var div = document.createElement("div");
+        div.className = "task";
+        var p = document.createElement("p");
+        p.textContent = t.title + ": " + (t.progress || "Pending");
+        var row = document.createElement("div");
+        row.className = "row";
+        ["Pending", "In Progress", "Completed"].forEach(function (s) {
+          var b = document.createElement("button");
+          b.textContent = s;
+          if ((t.progress || "Pending") === s) b.className = "on";
+          b.onclick = function () {
+            IRADB.updateRecord("tasks", t.id, { progress: s }).then(show, fail);
+          };
+          row.appendChild(b);
+        });
+        var del = document.createElement("button");
+        del.textContent = "Delete " + t.title;
+        del.onclick = function () {
+          IRADB.markDeleted("tasks", t.id).then(show, fail);
+        };
+        div.append(p, row, del);
+        $("list").appendChild(div);
+      });
+      $("count").textContent = (list.length - gone) + " active, " + gone +
+        " deleted (kept in backup)";
+    }, fail);
+  }
+
+  $("add").onclick = function () {
+    IRADB.listRecords("tasks", true).then(function (all) {
+      return IRADB.createRecord("tasks", {
+        project: "step2-test",
+        title: "Task " + (mine(all).length + 1),
+        progress: "Pending"
+      });
+    }).then(show, fail);
+  };
+  $("exp").onclick = function () {
+    IRADB.exportBackup().then(function (r) {
+      $("msg").textContent = "Saved TEST-" + r.fileName;
+    }, fail);
+  };
+  $("imp").onclick = function () { $("file").click(); };
+  $("file").onchange = function () {
+    var f = $("file").files[0];
+    if (!f) return;
+    if (f.name.indexOf("TEST-") !== 0) {
+      $("msg").textContent = "Refused: choose a file whose name starts with TEST-";
+      $("file").value = "";
+      return;
+    }
+    IRADB.importBackup(f).then(function (r) {
+      $("msg").textContent = "Imported. " + r.skipped + " kept because newer data was here.";
+      return show();
+    }, fail);
+    $("file").value = "";
+  };
+
+  // Load the live db.js (read only) and db-test.js. Run db-test.js only if it is
+  // exactly the live file with just the database name line changed.
+  function read(url) {
+    return fetch(url, { cache: "no-store" }).then(function (r) {
+      if (!r.ok) throw new Error(url + " not found");
+      return r.text();
+    });
+  }
+  Promise.all([read("/IRA/db.js"), read("./db-test.js")]).then(function (f) {
+    var liveLine = 'var DB_NAME = "ira-db";';
+    var testLine = 'var DB_NAME = "' + BOX + '";';
+    var parts = f[0].split(liveLine);
+    var code = f[1];
+    if (parts.length !== 2 || code !== parts.join(testLine)) {
+      throw new Error("db-test.js does not exactly match the live db.js");
+    }
+    var s = document.createElement("script");
+    s.textContent = code;
+    document.body.appendChild(s);
+    if (!window.IRADB) throw new Error("db-test.js did not run");
+    if (stopped) return;
+    $("safe").textContent = "SAFE: using ira-test-db only";
+    $("app").hidden = false;
+    return show();
+  }).catch(function (e) { stop(e.message); });
+})();
+</script>
+</body>
+</html>
