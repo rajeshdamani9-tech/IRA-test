@@ -1,3 +1,4 @@
+
 // db.js - IRA storage and backup (Step 1: storage foundation)
 var IRADB = (function () {
   "use strict";
