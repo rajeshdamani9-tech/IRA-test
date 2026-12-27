@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IRA Restore Test 2</title>
+<style>body{font:18px system-ui,sans-serif;max-width:600px;margin:auto;padding:16px}button{width:100%;font-size:20px;padding:16px}pre{white-space:pre-wrap}</style></head><body>
+<h2>IRA Restore Test 2</h2>
+<p>Import broken halfway. Uses only a throwaway database.</p>
+<button id="run">Run test</button><pre id="out"></pre>
+<script>
+// Safety lock: this page can open or delete only the throwaway database.
+var DB = "ira-restore2-throwaway-db";
+var realOpen = indexedDB.open.bind(indexedDB);
+indexedDB.open = function (name, v) {
+  if (name !== DB) throw new Error("Blocked: not the throwaway database");
+  return realOpen(name, v);
+};
+// No files are downloaded by this test.
+HTMLAnchorElement.prototype.click = function () {};
+</script>
+<script src="restore2-db.js"></script>
+<script>
+var out = document.getElementById("out");
+function say(t) { out.textContent += t + "\n"; }
+function snapshot() {
+  return Promise.all([IRADB.loadAll()].concat(["projects","tasks","history","approvals","reports"]
+    .map(function (b) { return IRADB.listRecords(b, true); }))).then(JSON.stringify);
+}
+document.getElementById("run").onclick = async function () {
+  this.disabled = true;
+  out.textContent = "";
+  try {
+    await new Promise(function (ok, no) {
+      var r = indexedDB.deleteDatabase(DB);
+      r.onsuccess = ok; r.onerror = no;
+      r.onblocked = function () { no(new Error("Close other tabs of this test")); };
+    });
+    await IRADB.save("old-note", "old value");
+    var old = await IRADB.createRecord("projects", { title: "Old project" });
+    var before = await snapshot();
+    var later = new Date(Date.now() + 60000).toISOString();
+    function rec(id, title) {
+      return { id: id, title: title, project: "", createdAt: later, updatedAt: later,
+        deviceId: "test", deleted: false, deletedAt: null };
+    }
+    var file = new Blob([JSON.stringify({ app: "IRA", formatVersion: 2,
+      records: [{ key: "old-note", value: "CHANGED" }],
+      boxes: { projects: [rec(old.id, "CHANGED"), rec("new-1", "New project"), rec("break-here", "Break")] } })]);
+    var written = 0, broke = false;
+    var realPut = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (value) {
+      if (value && value.id === "break-here") { broke = true; throw new Error("Deliberate break"); }
+      written++;
+      return realPut.apply(this, arguments);
+    };
+    var message = "Import was accepted";
+    try { await IRADB.importBackup(file); }
+    catch (e) { message = e.message; }
+    finally { IDBObjectStore.prototype.put = realPut; }
+    var same = (await snapshot()) === before;
+    say("Changes written before the break: " + written);
+    say("Break happened: " + (broke ? "yes" : "no"));
+    say("Message: " + message);
+    say("Old records unchanged, nothing new: " + (same ? "yes" : "no"));
+    say("");
+    say(broke && written >= 2 && same && message.indexOf("Import failed") === 0 ? "PASS" : "FAIL");
+  } catch (e) {
+    say("FAIL - test could not run: " + e.message);
+  }
+};
+</script></body></html>
