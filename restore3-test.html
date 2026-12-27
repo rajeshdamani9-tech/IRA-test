@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IRA Restore Test 3</title>
+<style>body{font:18px system-ui,sans-serif;max-width:600px;margin:auto;padding:16px}button{width:100%;font-size:20px;padding:16px}pre{white-space:pre-wrap}</style></head><body>
+<h2>IRA Restore Test 3</h2>
+<p>Restores a good TEST backup into its own empty database.</p>
+<p><b>Choose your newest TEST-IRA-backup file:</b></p>
+<input type="file" id="file" accept=".json,application/json">
+<pre id="out"></pre>
+<script>
+// Safety lock: this page can open or delete only the throwaway database.
+var DB = "ira-restore3-db";
+var realOpen = indexedDB.open.bind(indexedDB);
+indexedDB.open = function (name, v) {
+  if (name !== DB) throw new Error("Blocked: not the throwaway database");
+  return realOpen(name, v);
+};
+// No files are downloaded by this test.
+HTMLAnchorElement.prototype.click = function () {};
+</script>
+<script src="restore3-db.js"></script>
+<script>
+var out = document.getElementById("out");
+var BOXES = ["projects", "tasks", "history", "approvals", "reports"];
+function say(t) { out.textContent += t + "\n"; }
+function sorted(list, key) {
+  return JSON.stringify(list.slice().sort(function (a, b) { return a[key] < b[key] ? -1 : 1; }));
+}
+document.getElementById("file").onchange = async function () {
+  var file = this.files[0];
+  if (!file) return;
+  if (file.name.indexOf("TEST-IRA-backup-") !== 0) {
+    out.textContent = "Not used. Choose a file starting with TEST-IRA-backup-";
+    this.value = "";
+    return;
+  }
+  this.disabled = true;
+  out.textContent = "";
+  try {
+    // Start empty: this removes only the Test 3 database.
+    await new Promise(function (ok, no) {
+      var r = indexedDB.deleteDatabase(DB);
+      r.onsuccess = ok; r.onerror = no;
+      r.onblocked = function () { no(new Error("Close other tabs of this test")); };
+    });
+    var start = (await IRADB.loadAll()).length;
+    for (var b of BOXES) start += (await IRADB.listRecords(b, true)).length;
+    say("Items before restore: " + start);
+    var data = JSON.parse(await file.text());
+    await IRADB.importBackup(file);
+    var wrong = [];
+    if (sorted(await IRADB.loadAll(), "key") !== sorted(data.records, "key")) wrong.push("original box");
+    var total = data.records.length, got = {};
+    for (var n of BOXES) {
+      got[n] = await IRADB.listRecords(n, true);
+      var want = data.boxes[n] || [];
+      total += want.length;
+      if (sorted(got[n], "id") !== sorted(want, "id")) wrong.push(n);
+    }
+    say("Items in backup: " + total);
+    say("Extra, missing or changed: " + (wrong.length ? wrong.join(", ") : "none"));
+    var projects = got.projects.filter(function (p) { return !p.deleted; });
+    projects.forEach(function (p) {
+      say("");
+      say(p.workspace + " > " + p.title);
+      got.tasks.forEach(function (t) {
+        if (t.project === p.id && !t.deleted) say("  Task: " + t.title + " (" + (t.progress || "Not started") + ")");
+      });
+      got.reports.forEach(function (r) {
+        if (r.project === p.id && r.kind === "note" && !r.deleted) say("  Note: " + r.title);
+      });
+    });
+    say("");
+    say(start === 0 && !wrong.length && projects.length ? "PASS" : "FAIL");
+  } catch (e) {
+    say("FAIL - " + e.message);
+  }
+};
+</script></body></html>
