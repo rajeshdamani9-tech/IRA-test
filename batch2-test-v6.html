@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IRA DELETE TEST</title>
+  <link rel="stylesheet" href="batch1-style.css">
+</head>
+<body>
+  <header class="top">
+    <h1>IRA DELETE TEST</h1>
+    <p>Your personal workspace</p>
+  </header>
+
+  <main>
+    <section data-view="home">
+      <h2>Workspaces</h2>
+      <a class="card" data-category="katha-jyoti-bhakti" href="#category/katha-jyoti-bhakti">Katha Jyoti Bhakti</a>
+      <a class="card" data-category="kdp-books-and-novels" href="#category/kdp-books-and-novels">KDP books and novels</a>
+      <a class="card" data-category="childrens-colouring-books" href="#category/childrens-colouring-books">Children's colouring books</a>
+      <a class="card" data-category="ram-naam-devotional-projects" href="#category/ram-naam-devotional-projects">Ram Naam devotional projects</a>
+      <a class="card" data-category="future-business" href="#category/future-business">Future business</a>
+      <a class="card" data-category="payhip-store" href="#category/payhip-store">Payhip store</a>
+    </section>
+
+    <section data-view="category" hidden>
+      <a class="card" href="#home">Back</a>
+      <h2 id="category-name"></h2>
+      <p>Nothing here yet. Chat, tasks and files will be added in later stages.</p>
+    </section>
+
+    <section data-view="settings" hidden>
+      <h2>Settings</h2>
+    </section>
+  </main>
+
+  <nav class="bottom">
+    <a class="card" data-nav="home" href="#home">Home</a>
+    <a class="card" data-nav="settings" href="#settings">Settings</a>
+  </nav>
+
+  <script src="batch2-db-v6.js"></script>
+  <script src="batch2-app-v6.js"></script>
+</body>
+      </html>
