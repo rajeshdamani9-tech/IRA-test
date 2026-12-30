@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IRA Restore Test 4</title>
+<style>body{font:18px system-ui,sans-serif;max-width:600px;margin:auto;padding:16px}button{width:100%;font-size:20px;padding:16px}pre{white-space:pre-wrap}</style></head><body>
+<h2>IRA Restore Test 4</h2>
+<p>Import must not bring back permission. Uses only a throwaway database.</p>
+<button id="run">Run test</button><pre id="out"></pre>
+<script>
+// Safety lock: this page can open or delete only the throwaway database.
+var DB = "ira-restore4-throwaway-db";
+var realOpen = indexedDB.open.bind(indexedDB);
+indexedDB.open = function (name, v) {
+  if (name !== DB) throw new Error("Blocked: not the throwaway database");
+  return realOpen(name, v);
+};
+// No files are downloaded by this test.
+HTMLAnchorElement.prototype.click = function () {};
+</script>
+<script src="restore4-db.js"></script>
+<script>
+var out = document.getElementById("out"), all = true;
+function check(name, ok) { all = all && ok; out.textContent += (ok ? "yes  " : "NO   ") + name + "\n"; }
+async function refused(job) { try { await job(); return false; } catch (e) { return true; } }
+document.getElementById("run").onclick = async function () {
+  var D = IRADB;
+  this.disabled = true; out.textContent = ""; all = true;
+  try {
+    await new Promise(function (ok, no) {
+      var r = indexedDB.deleteDatabase(DB);
+      r.onsuccess = ok; r.onerror = no;
+      r.onblocked = function () { no(new Error("Close other tabs of this test")); };
+    });
+    var p = await D.createRecord("projects", { title: "Test", workspace: "Payhip store" });
+    async function make(title, approved) {
+      var t = await D.createRecord("tasks", { project: p.id, title: title });
+      var a = await D.requestApproval(t.id, "test");
+      if (approved) await D.approve(a.id);
+      return { task: t.id, approval: a.id };
+    }
+    var A = await make("Approved task", true), W = await make("Waiting task", false), X = await make("Deleted task", true);
+    await D.markDeleted("tasks", X.task);
+    var data = { app: "IRA", formatVersion: 2, records: await D.loadAll(), boxes: {} };
+    for (var b of ["projects", "tasks", "history", "approvals", "reports"]) data.boxes[b] = await D.listRecords(b, true);
+    check("Backup holds an approved and a waiting task", (await D.checkGate(A.task)).allowed && (await D.getRecord("tasks", W.task)).status === "Waiting for approval");
+
+    var bad = JSON.parse(JSON.stringify(data));
+    bad.boxes.projects.push(Object.assign({}, bad.boxes.projects[0], { id: "new-1", title: "New" }));
+    var before = JSON.stringify([await D.listRecords("projects", true), await D.listRecords("tasks", true), await D.listRecords("approvals", true)]);
+    var realPut = IDBObjectStore.prototype.put, hit = false;
+    IDBObjectStore.prototype.put = function (v) {
+      if (v && v.voided) { hit = true; throw new Error("Deliberate break"); }
+      return realPut.apply(this, arguments);
+    };
+    var failed;
+    try { failed = await refused(function () { return D.importBackup(new Blob([JSON.stringify(bad)])); }); }
+    finally { IDBObjectStore.prototype.put = realPut; }
+    var after = JSON.stringify([await D.listRecords("projects", true), await D.listRecords("tasks", true), await D.listRecords("approvals", true)]);
+    check("Broken import changed nothing", hit && failed && before === after);
+
+    await D.importBackup(new Blob([JSON.stringify(data)]));
+    var tasks = await D.listRecords("tasks", true), history = await D.listRecords("approvals", true);
+    check("All tasks are now Draft", tasks.length === 3 && tasks.every(function (t) { return t.status === "Draft"; }));
+    check("No task can run", !(await D.checkGate(A.task)).allowed && !(await D.checkGate(W.task)).allowed);
+    check("Approval history kept", history.length === 3 && history.filter(function (a) { return a.status === "Approved"; }).length === 2);
+    check("Old waiting request refused", await refused(function () { return D.approve(W.approval); }));
+    check("Old permission cannot be switched back on", await refused(function () { return D.updateRecord("approvals", A.approval, { voided: false }); }));
+    check("Deleted task stays deleted", (await D.getRecord("tasks", X.task)).deleted === true);
+    await new Promise(function (r) { setTimeout(r, 20); });
+    var fresh = await D.requestApproval(A.task, "again");
+    await D.approve(fresh.id);
+    check("Fresh approval works", (await D.checkGate(A.task)).allowed);
+    out.textContent += "\n" + (all ? "PASS" : "FAIL");
+  } catch (e) {
+    out.textContent += "\nFAIL - " + e.message;
+  }
+};
+</script></body></html>
